@@ -54,6 +54,11 @@ async def get_access_token() -> str:
         return response.json()["access_token"]
 
 
+def _odata_str(value: Any) -> str:
+    """Escape a value for use inside single quotes in an OData key or filter."""
+    return str(value).replace("'", "''")
+
+
 async def cpi_get(path: str, params: dict[str, Any] | None = None) -> Any:
     """Generic GET helper for SAP CPI OData APIs (JSON)."""
     token = await get_access_token()
@@ -737,7 +742,7 @@ async def search_messages_by_integration_flow(
         params={
             "$top": top,
             "$orderby": "LogStart desc",
-            "$filter": f"IntegrationFlowName eq '{iflow_id}'",
+            "$filter": f"IntegrationFlowName eq '{_odata_str(iflow_id)}'",
         },
     )
 
@@ -750,20 +755,102 @@ async def get_message_processing_log(message_guid: str) -> dict:
     Args:
         message_guid: The CPI message GUID.
     """
-    return await cpi_get(f"/api/v1/MessageProcessingLogs('{message_guid}')")
+    return await cpi_get(f"/api/v1/MessageProcessingLogs('{_odata_str(message_guid)}')")
 
 
 @mcp.tool()
 async def get_message_processing_log_runs(message_guid: str) -> dict:
     """
-    Get the processing run steps for a message (trace/run steps).
+    Get the processing runs for a message (run level, not the individual steps).
+
+    Each run carries RunStart, RunStop, LogLevel and OverallState plus a deferred
+    RunSteps navigation. Use get_message_processing_log_run_steps to walk the steps.
 
     Args:
         message_guid: The CPI message GUID.
     """
     return await cpi_get(
-        f"/api/v1/MessageProcessingLogs('{message_guid}')/MessageProcessingLogRuns"
+        f"/api/v1/MessageProcessingLogs('{_odata_str(message_guid)}')/Runs"
     )
+
+
+@mcp.tool()
+async def get_message_processing_log_run_steps(
+    message_guid: str,
+    run_id: str | None = None,
+    child_count: int | None = None,
+) -> dict:
+    """
+    Get the run steps (processing timeline) for a CPI message.
+
+    Walks MessageProcessingLogs->Runs->RunSteps when run_id is not given. Per step
+    trace messages are only available while the tenant keeps them and only when the
+    iFlow ran with log level TRACE; otherwise the trace list is empty.
+
+    Known API constraints, verified against the runtime OData service:
+      - Trace messages are only reachable through
+        MessageProcessingLogRunSteps(RunId='..',ChildCount=n)/TraceMessages. The
+        TraceMessages entity set itself answers HTTP 501.
+      - A single step must be addressed by its RunId/ChildCount key. $filter on
+        ChildCount silently returns zero rows and $expand answers HTTP 501, so this
+        tool issues one request per step.
+      - Exchange/message properties are not retrievable on this service version: the
+        MessageProcessingLogRunStepProperties entity set answers HTTP 500 "Only
+        retrievable via $expand" while $expand is not implemented. Read payload
+        retention through get_message_processing_log_attachments instead.
+
+    Args:
+        message_guid: The CPI message GUID.
+        run_id: Skip the Runs lookup and use a known run id directly.
+        child_count: Return only this step of the run instead of all steps.
+    """
+    guid = _odata_str(message_guid)
+
+    run_ids: list[str] = []
+    if run_id:
+        run_ids = [run_id]
+    else:
+        runs = await cpi_get(f"/api/v1/MessageProcessingLogs('{guid}')/Runs")
+        run_ids = [run["Id"] for run in runs.get("d", {}).get("results", [])]
+        if not run_ids:
+            return {"success": True, "runs": [], "steps": []}
+
+    steps: list[dict[str, Any]] = []
+    for rid in run_ids:
+        escaped_run = _odata_str(rid)
+        if child_count is not None:
+            # $filter on ChildCount returns no rows here; the step is addressable by key.
+            single = await cpi_get(
+                f"/api/v1/MessageProcessingLogRunSteps(RunId='{escaped_run}',ChildCount={int(child_count)})"
+            )
+            raw_steps = single.get("d")
+            listed = [raw_steps] if isinstance(raw_steps, dict) else []
+        else:
+            result = await cpi_get(
+                f"/api/v1/MessageProcessingLogRuns('{escaped_run}')/RunSteps"
+            )
+            listed = result.get("d", {}).get("results", [])
+
+        for step in listed:
+            entry = {
+                "RunId": rid,
+                "ChildCount": step.get("ChildCount"),
+                "ModelStepId": step.get("ModelStepId"),
+                "StepId": step.get("StepId"),
+                "Activity": step.get("Activity"),
+                "BranchId": step.get("BranchId"),
+                "Status": step.get("Status"),
+                "StepStart": step.get("StepStart"),
+                "StepStop": step.get("StepStop"),
+            }
+            traces = await cpi_get(
+                "/api/v1/MessageProcessingLogRunSteps("
+                f"RunId='{escaped_run}',ChildCount={step['ChildCount']})/TraceMessages"
+            )
+            entry["TraceCount"] = len(traces.get("d", {}).get("results", []))
+            steps.append(entry)
+
+    return {"success": True, "runs": run_ids, "steps": steps}
 
 
 @mcp.tool()
@@ -775,7 +862,7 @@ async def get_message_processing_log_attachments(message_guid: str) -> dict:
         message_guid: The CPI message GUID.
     """
     return await cpi_get(
-        f"/api/v1/MessageProcessingLogs('{message_guid}')/Attachments"
+        f"/api/v1/MessageProcessingLogs('{_odata_str(message_guid)}')/Attachments"
     )
 
 
@@ -788,7 +875,7 @@ async def get_message_processing_log_error_information(message_guid: str) -> dic
         message_guid: The CPI message GUID.
     """
     return await cpi_get(
-        f"/api/v1/MessageProcessingLogs('{message_guid}')/ErrorInformation"
+        f"/api/v1/MessageProcessingLogs('{_odata_str(message_guid)}')/ErrorInformation"
     )
 
 
@@ -803,7 +890,7 @@ async def get_message_processing_log_custom_header_properties(
         message_guid: The CPI message GUID.
     """
     return await cpi_get(
-        f"/api/v1/MessageProcessingLogs('{message_guid}')/CustomHeaderProperties"
+        f"/api/v1/MessageProcessingLogs('{_odata_str(message_guid)}')/CustomHeaderProperties"
     )
 
 
